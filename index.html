@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Волна: свободная музыка</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:#11101c;color:#f1efff;padding:16px 16px 140px}
+main{max-width:760px;margin:auto}
+h1{margin:0 0 4px}h2{font-size:18px;margin:24px 0 8px}
+p{color:#a9a5c4;margin:0 0 12px}
+input,select,button{font:inherit;border-radius:10px;border:1px solid #34314f;background:#1c1a2e;color:inherit;padding:10px 12px}
+button{cursor:pointer}button.main{background:#7c5cff;border-color:#7c5cff}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.row input,.row select{flex:1;min-width:150px}
+.track{display:flex;gap:8px;align-items:center;background:#1c1a2e;border-radius:12px;padding:10px;margin-bottom:8px}
+.track div{flex:1;min-width:0;overflow-wrap:anywhere}
+.track small{display:block;color:#a9a5c4}.track a{color:#b7a6ff}
+.track.on{outline:2px solid #7c5cff}
+.track button{padding:8px 10px}
+footer{position:fixed;left:0;right:0;bottom:0;background:#1c1a2e;padding:10px 16px;border-top:1px solid #34314f}
+audio{width:100%}
+</style>
+</head>
+<body>
+<main>
+<h1>🌊 Волна</h1>
+<p>Поиск свободной музыки (Creative Commons) в Internet Archive.</p>
+
+<form id="form" class="row">
+  <input id="q" placeholder="Название, настроение или ссылка archive.org" required>
+  <button class="main">Найти</button>
+</form>
+<p>Или загрузите плейлист файлом .csv:</p>
+<div class="row"><input id="csv" type="file" accept=".csv,text/csv"></div>
+<div id="status"></div>
+<div id="results"></div>
+
+<h2>Плейлисты</h2>
+<div class="row">
+  <select id="lists"></select>
+  <button id="new">+ Новый</button>
+  <button id="play" class="main">▶ Играть</button>
+  <button id="del">Удалить</button>
+</div>
+<div id="playlist"></div>
+</main>
+<footer><div id="now">Ничего не играет</div><audio id="audio" controls></audio></footer>
+
+<script>
+const $ = id => document.getElementById(id);
+let store = {"Мой плейлист": []};
+try { store = JSON.parse(localStorage.getItem('volna')) || store; } catch {}
+let current = Object.keys(store)[0], queue = [], pos = 0, searchId = 0;
+
+const save = () => { try { localStorage.setItem('volna', JSON.stringify(store)); } catch {} };
+
+const words = {'грустн':'sad','весел':'happy','спокойн':'calm','рок':'rock','джаз':'jazz',
+  'классик':'classical','электрон':'electronic','для учебы':'lofi','для учёбы':'lofi',
+  'для игр':'chiptune','энергичн':'energetic','рэп':'hip hop','поп':'pop'};
+
+function understand(text) {
+  const low = text.toLowerCase();
+  const found = Object.keys(words).filter(k => low.includes(k)).map(k => words[k]);
+  return found.length ? found.join(' ') : text.replace(/[^\p{L}\p{N} ]/gu, ' ').trim();
+}
+
+async function getJSON(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(r.status);
+  return r.json();
+}
+
+function toTracks(item, limit) {
+      const m = item.metadata || {};
+      if (!/creativecommons\.org/i.test(String(m.licenseurl || ''))) return [];
+      return (item.files || []).filter(f => /\.mp3$/i.test(f.name)).slice(0, limit).map(f => ({
+        title: f.title || f.name.replace(/^.*\//, '').replace(/\.mp3$/i, ''),
+        artist: [f.artist || f.creator || m.creator || 'Неизвестный автор'].flat().join(', '),
+        url: 'https://archive.org/download/' + encodeURIComponent(m.identifier) + '/' +
+             f.name.split('/').map(encodeURIComponent).join('/'),
+        license: String(m.licenseurl || ''),
+        page: 'https://archive.org/details/' + encodeURIComponent(m.identifier)
+      }));
+}
+
+async function search(text) {
+  const id = ++searchId;
+  $('results').innerHTML = '';
+  $('status').textContent = 'Ищу…';
+  const link = text.match(/archive\.org\/(?:details|download)\/([^\/?#\s]+)/i);
+  if (!link && /^https?:\/\//i.test(text.trim())) { $('status').textContent = 'Поддерживаются только ссылки archive.org/details/…'; return; }
+  const q = link ? link[1] : understand(text);
+  if (!q) { $('status').textContent = 'Напишите слово.'; return; }
+  try {
+    const query = `collection:netlabels AND licenseurl:*creativecommons* AND (${q})`;
+    const data = link ? {response:{docs:[{identifier:decodeURIComponent(link[1])}]}} : await getJSON('https://archive.org/advancedsearch.php?q=' + encodeURIComponent(query) +
+      '&fl[]=identifier&sort[]=downloads+desc&rows=8&output=json');
+    const items = await Promise.all(data.response.docs.map(d =>
+      getJSON('https://archive.org/metadata/' + encodeURIComponent(d.identifier)).catch(() => null)));
+    if (id !== searchId) return;
+    const tracks = items.filter(Boolean).flatMap(item => toTracks(item, link ? Infinity : 4));
+    $('status').textContent = tracks.length ? `Найдено треков: ${tracks.length}` : link ? 'По этой ссылке нет MP3 со свободной лицензией.' : 'Ничего не нашлось. Попробуйте по-английски.';
+    draw($('results'), tracks, false);
+    if (link && tracks.length) {
+      const all = document.createElement('button');
+      all.textContent = '+ Все в плейлист';
+      all.onclick = () => {
+        tracks.forEach(t => { if (!store[current].some(x => x.url === t.url)) store[current].push(t); });
+        save(); showList(); all.textContent = '✓ Добавлены';
+      };
+      $('results').prepend(all);
+    }
+  } catch {
+    if (id === searchId) $('status').textContent = 'Не получилось связаться с архивом. Попробуйте ещё раз.';
+  }
+}
+
+function parseCSV(text) {
+  const head = text.split('\n')[0];
+  const sep = head.split(';').length > head.split(',').length ? ';' : ',';
+  const rows = [];
+  let row = [], cell = '', quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c !== '"') cell += c;
+      else if (text[i + 1] === '"') { cell += c; i++; }
+      else quoted = false;
+    } else if (c === '"') quoted = true;
+    else if (c === sep) { row.push(cell); cell = ''; }
+    else if (c === '\n') { row.push(cell.replace(/\r$/, '')); rows.push(row); row = []; cell = ''; }
+    else cell += c;
+  }
+  if (cell || row.length) { row.push(cell.replace(/\r$/, '')); rows.push(row); }
+  return rows;
+}
+
+const plain = s => String(s).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const has = (text, part) => ` ${plain(text)} `.includes(` ${plain(part)} `);
+
+async function findOne(title, artist) {
+  const query = `mediatype:audio AND licenseurl:*creativecommons* AND "${plain(title)}" AND "${plain(artist)}"`;
+  const data = await getJSON('https://archive.org/advancedsearch.php?q=' + encodeURIComponent(query) +
+    '&fl[]=identifier&rows=3&output=json');
+  for (const d of data.response.docs) {
+    const item = await getJSON('https://archive.org/metadata/' + encodeURIComponent(d.identifier));
+    const hit = toTracks(item, Infinity).find(t => has(t.title, title) && has(t.artist, artist));
+    if (hit) return hit;
+  }
+}
+
+async function importCSV(file) {
+  const id = ++searchId;
+  $('results').innerHTML = '';
+  const rows = parseCSV((await file.text()).replace(/^﻿/, ''));
+  const head = (rows.shift() || []).map(plain);
+  const column = names => head.findIndex(h => names.includes(h));
+  const ti = column(['track name', 'title', 'name', 'track', 'название']);
+  const ai = column(['artist name s', 'artist name', 'artist', 'artists', 'исполнитель']);
+  if (ti < 0 || ai < 0) { $('status').textContent = 'В файле нужны колонки с названием трека и исполнителем.'; return; }
+  const wanted = rows.map(r => [r[ti] || '', (r[ai] || '').split(/[;,]/)[0]])
+    .filter(([t, a]) => plain(t) && plain(a));
+  let name = file.name.replace(/\.csv$/i, '') || 'CSV';
+  while (Object.hasOwn(store, name)) name += ' (2)';
+  const found = [], missing = [];
+  let failed = 0;
+  for (const [i, [title, artist]] of wanted.entries()) {
+    $('status').textContent = `Ищу ${i + 1} из ${wanted.length}…`;
+    try {
+      const hit = await findOne(title, artist);
+      if (id !== searchId) return;
+      if (hit) found.push(hit); else missing.push([title, artist]);
+    } catch {
+      if (id !== searchId) return;
+      missing.push([title, artist]); failed++;
+    }
+  }
+  if (found.length) { store[name] = found; current = name; save(); showList(); }
+  $('status').textContent = `Найдено ${found.length} из ${wanted.length}.` +
+    (failed ? ` Из-за ошибки связи не проверено: ${failed}.` : '') +
+    (missing.length ? ' Остальные можно открыть на YouTube или Hitma,не пугайтесь если 404 :):' : '');
+  missing.forEach(([title, artist]) => {
+    const p = document.createElement('p'), a = document.createElement('a');
+    a.href = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(`${artist} ${title}`);
+    a.target = '_blank'; a.rel = 'noopener';
+    a.style.color = '#b7a6ff';
+    a.textContent = `${artist} — ${title}`;
+    p.append(a); $('results').append(p);
+    p.insertAdjacentHTML('beforeend', ['https://music.hitmo.net/'].map((u, i) => ` · <a style="color:#b7a6ff" target="_blank" rel="noopener" href="${u}${encodeURIComponent(artist + ' ' + title)}">${['Hitma'][i]}</a>`).join(''));
+  });
+}
+
+function draw(box, tracks, inPlaylist) {
+  box.innerHTML = '';
+  tracks.forEach((t, i) => {
+    const row = document.createElement('div');
+    row.className = 'track';
+    row.dataset.url = t.url;
+    const info = document.createElement('div');
+    const small = document.createElement('small');
+    small.textContent = t.artist + ' · ';
+    const link = document.createElement('a');
+    link.href = t.page; link.target = '_blank'; link.rel = 'noopener';
+    link.textContent = 'источник и лицензия';
+    small.append(link);
+    info.append(t.title, small);
+    const btn = (label, title, fn) => {
+      const b = document.createElement('button');
+      b.textContent = label; b.title = title; b.onclick = () => fn(b);
+      return b;
+    };
+    row.append(
+      btn('▶', 'Слушать', () => start(tracks, i)),
+      info,
+      btn('MP3', 'Скачать', b => download(t, b)),
+      inPlaylist
+        ? btn('✕', 'Убрать', () => { store[current].splice(i, 1); save(); showList(); })
+        : btn('+', 'В плейлист', b => {
+            if (!store[current].some(x => x.url === t.url)) store[current].push(t);
+            save(); showList(); b.textContent = '✓';
+          })
+    );
+    box.append(row);
+  });
+  mark();
+}
+
+async function download(t, b) {
+  b.textContent = '…';
+  try {
+    const r = await fetch(t.url);
+    if (!r.ok) throw new Error();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(await r.blob());
+    a.download = `${t.artist} - ${t.title}`.replace(/[\\/:*?"<>|]/g, '') + '.mp3';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  } catch {
+    location.href = t.url;
+  }
+  b.textContent = 'MP3';
+}
+
+function start(tracks, i) {
+  queue = [...tracks]; pos = i;
+  const t = queue[pos];
+  if (!t) return;
+  $('audio').src = t.url;
+  $('audio').play().catch(() => {});
+  $('now').textContent = `${t.artist} — ${t.title}`;
+  mark();
+}
+
+function mark() {
+  document.querySelectorAll('.track').forEach(r =>
+    r.classList.toggle('on', r.dataset.url === queue[pos]?.url));
+}
+
+function showList() {
+  $('lists').innerHTML = '';
+  Object.keys(store).forEach(n => $('lists').add(new Option(`${n} (${store[n].length})`, n, false, n === current)));
+  draw($('playlist'), store[current], true);
+}
+
+$('csv').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) importCSV(f); };
+$('form').onsubmit = e => { e.preventDefault(); search($('q').value); };
+$('lists').onchange = e => { current = e.target.value; showList(); };
+$('new').onclick = () => {
+  const n = (prompt('Название плейлиста') || '').trim();
+  if (!n) return;
+  if (!Object.hasOwn(store, n)) store[n] = [];
+  current = n; save(); showList();
+};
+$('del').onclick = () => {
+  if (!confirm(`Удалить «${current}»?`)) return;
+  delete store[current];
+  if (!Object.keys(store).length) store['Мой плейлист'] = [];
+  current = Object.keys(store)[0]; save(); showList();
+};
+$('play').onclick = () => start(store[current], 0);
+$('audio').onended = () => { if (pos + 1 < queue.length) start(queue, pos + 1); };
+showList();
+</script>
+</body>
+</html>
